@@ -14,11 +14,14 @@
  * live in CODE, not the prompt" rule — the model deciding to call a write tool
  * is never what authorizes the write; a human Confirm click is.
  *
- * Body: { user_id, messages: [{ role: "user"|"assistant", text }] }
+ * The caller is identified by their JWT; a user_id in the body is ignored.
+ * Body: { messages: [{ role: "user"|"assistant", text }] }
  * Secrets: GROQ_API_KEY  (optional GROQ_MODEL)   Auto: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
  */
 
-import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createAdminClient, requireUser } from "../_shared/auth.ts";
+import { ACTIVE_STATUSES, FINISHED_STATUSES } from "../_shared/placement-logic.ts";
 
 // Swap models without a code redeploy: `supabase secrets set GROQ_MODEL=...`
 const MODEL = Deno.env.get("GROQ_MODEL") ?? "llama-3.3-70b-versatile";
@@ -107,11 +110,15 @@ async function getPlaylistSummary(sb: SupabaseClient, userId: string, a: Args) {
     change = s[s.length - 1].follower_count - s[0].follower_count;
     pct = s[0].follower_count ? +((change / s[0].follower_count) * 100).toFixed(1) : null;
   }
-  const { count: pending } = await sb
-    .from("scheduled_tasks")
+  const { count: pending, error: pendingErr } = await sb
+    .from("placement_jobs")
     .select("id", { count: "exact", head: true })
+    .eq("user_id", userId)
     .eq("playlist_id", pid)
-    .eq("status", "pending");
+    .in("status", ACTIVE_STATUSES);
+  // Throwing hands the model an error. Carrying on would tell the user "nothing
+  // is scheduled" when really we don't know.
+  if (pendingErr) throw new Error(`Couldn't read scheduled jobs: ${pendingErr.message}`);
   const { data: hist } = await sb
     .from("track_history")
     .select("action, acted_at, tracks(title, artist_name)")
@@ -125,7 +132,7 @@ async function getPlaylistSummary(sb: SupabaseClient, userId: string, a: Args) {
     track_count: (pl?.playlist_tracks as any)?.[0]?.count ?? 0,
     change_30d: change,
     change_pct_30d: pct,
-    pending_tasks: pending ?? 0,
+    pending_jobs: pending ?? 0,
     // deno-lint-ignore no-explicit-any
     recent_activity: (hist ?? []).map((h: any) => ({
       action: h.action, when: h.acted_at, title: h.tracks?.title, artist: h.tracks?.artist_name,
@@ -203,18 +210,21 @@ async function findTrackInPlaylists(sb: SupabaseClient, userId: string, a: Args)
     .select("track_id, added_at, playlists!inner(id, name, user_id)")
     .in("track_id", ids)
     .eq("playlists.user_id", userId);
-  const { data: tasks } = await sb
-    .from("scheduled_tasks")
-    .select("track_id, playlist_id, scheduled_for")
+  // Only jobs whose track is in the playlist now. A `scheduled` placement also has
+  // a removal time, but for a copy that hasn't been added yet.
+  const { data: jobs, error: jobsErr } = await sb
+    .from("placement_jobs")
+    .select("track_id, playlist_id, remove_at")
     .eq("user_id", userId)
-    .eq("action_type", "remove")
-    .eq("status", "pending")
-    .in("track_id", ids);
+    .in("status", ["in_playlist", "removing"])
+    .in("track_id", ids)
+    .order("remove_at", { ascending: true });
+  if (jobsErr) throw new Error(`Couldn't read scheduled jobs: ${jobsErr.message}`);
   const byTrack = new Map<string, Args[]>();
   for (const row of pt ?? []) {
     // deno-lint-ignore no-explicit-any
     const pl = (row as any).playlists;
-    const sched = (tasks ?? []).find((t) => t.track_id === row.track_id && t.playlist_id === pl?.id)?.scheduled_for ?? null;
+    const sched = (jobs ?? []).find((j) => j.track_id === row.track_id && j.playlist_id === pl?.id)?.remove_at ?? null;
     const arr = byTrack.get(row.track_id) ?? [];
     // Include playlist_id + track_id so the model can pass exact ids to
     // remove_track without cross-referencing another tool (or guessing).
@@ -239,20 +249,46 @@ async function findTracksInPlaylists(sb: SupabaseClient, userId: string, a: Args
   return { results };
 }
 
+const MAX_JOBS = 50;
+
 async function listScheduledTasks(sb: SupabaseClient, userId: string, a: Args) {
+  // The model writes statuses by hand, so forgive "In playlist" for in_playlist.
+  // Anything unknown gets an error listing the options: an empty list would be
+  // read as "you have no such jobs".
+  const wanted = String(a.status ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const known: string[] = [...ACTIVE_STATUSES, ...FINISHED_STATUSES];
+  const pending = wanted === "pending";
+  if (wanted && !pending && !known.includes(wanted)) {
+    return { error: `Unknown status "${a.status}". Use pending, or one of: ${known.join(", ")}.` };
+  }
+
   let query = sb
-    .from("scheduled_tasks")
-    .select("id, action_type, scheduled_for, status, playlists(name), tracks(title, artist_name)")
+    .from("placement_jobs")
+    .select(
+      "id, kind, status, position, add_at, remove_at, error, playlists(name), tracks(title, artist_name)",
+      { count: "exact" }
+    )
     .eq("user_id", userId);
   if (a.playlist_id) query = query.eq("playlist_id", a.playlist_id);
-  if (a.status) query = query.eq("status", a.status);
-  const { data } = await query.order("scheduled_for", { ascending: true }).limit(100);
+  if (pending) query = query.in("status", ACTIVE_STATUSES);
+  else if (wanted) query = query.eq("status", wanted);
+
+  // In-progress jobs: soonest to end first. Otherwise newest first, like the UI.
+  const { data, count, error } = await query
+    .order(pending ? "remove_at" : "created_at", { ascending: pending })
+    .limit(MAX_JOBS);
+  if (error) throw new Error(`Couldn't read scheduled jobs: ${error.message}`);
   return {
+    total: count ?? 0,
     // deno-lint-ignore no-explicit-any
-    tasks: (data ?? []).map((t: any) => ({
-      task_id: t.id, playlist: t.playlists?.name, action: t.action_type,
-      track: t.tracks?.title, artist: t.tracks?.artist_name,
-      scheduled_for: t.scheduled_for, status: t.status,
+    jobs: (data ?? []).map((j: any) => ({
+      job_id: j.id, kind: j.kind, status: j.status,
+      playlist: j.playlists?.name, track: j.tracks?.title, artist: j.tracks?.artist_name,
+      // Stored 0-based, shown the way people count. Removal-only jobs have none.
+      position: j.position === null ? null : j.position === 0 ? "top" : j.position + 1,
+      add_at: j.add_at, remove_at: j.remove_at,
+      // Spotify's replies can be long, and every character costs tokens.
+      error: j.error ? String(j.error).slice(0, 200) : null,
     })),
   };
 }
@@ -361,7 +397,7 @@ const TOOLS: { decl: Args; handler: Handler }[] = [
     handler: getPlaylistSummary,
     decl: {
       name: "get_playlist_summary",
-      description: "A compact computed digest of one playlist: follower count, track count, 30d change, pending task count, and last 5 add/remove events.",
+      description: "A compact computed digest of one playlist: follower count, track count, 30d change, number of scheduled jobs still in progress (pending_jobs), and last 5 add/remove events.",
       parameters: { type: "object", properties: { playlist_id: S("the playlist id") }, required: ["playlist_id"] },
     },
   },
@@ -385,7 +421,7 @@ const TOOLS: { decl: Args; handler: Handler }[] = [
     handler: findTrackInPlaylists,
     decl: {
       name: "find_track_in_playlists",
-      description: "Find which of the user's playlists contain a track (by name or id). Returns the track_id and, for each playlist, its playlist_id + name, when it was added, and any pending scheduled removal. Use the returned ids verbatim for remove_track.",
+      description: "Find which of the user's playlists contain a track (by name or id). Returns the track_id and, for each playlist, its playlist_id + name, when it was added, and scheduled_removal (UTC time it will be removed automatically, or null). Use the returned ids verbatim for remove_track.",
       parameters: { type: "object", properties: { query: S("song name or track id") }, required: ["query"] },
     },
   },
@@ -401,8 +437,17 @@ const TOOLS: { decl: Args; handler: Handler }[] = [
     handler: listScheduledTasks,
     decl: {
       name: "list_scheduled_tasks",
-      description: "List scheduled tasks (future removals/adds). Filter by playlist_id and/or status (pending|completed|failed).",
-      parameters: { type: "object", properties: { playlist_id: S("optional playlist filter"), status: S("pending | completed | failed") } },
+      description:
+        "List the user's scheduled jobs. kind 'placement' = add a track at add_at, then remove it at remove_at; kind 'removal' = the track is already in the playlist and is only removed at remove_at. " +
+        "position is where it was asked to go ('top' or a number from 1). Times are UTC. status: scheduled (not added yet), adding, in_playlist (waiting for its removal time), removing, removed, cancelled, failed, " +
+        "not_found (track was already gone), removal_blocked (Spotify refused access), duplicate_found (more than one copy, so nothing was removed). Returns at most 50; total is the full count.",
+      parameters: {
+        type: "object",
+        properties: {
+          playlist_id: S("optional playlist filter"),
+          status: S("optional: one status from the description, or 'pending' for everything still in progress"),
+        },
+      },
     },
   },
   {
@@ -432,7 +477,12 @@ playlist the user meant and call remove_track with those EXACT ids (copy them ve
 a name, never invent an id). remove_track does not delete anything itself: it asks the user to
 confirm first, and the app runs the removal only after they click Confirm — so just call it with
 the ids and do not also ask "are you sure?" in text.
-You cannot yet add tracks, shuffle, or schedule — if asked for those, say they're coming soon.`;
+The app can schedule a track: add it at a chosen time and position, keep it for a set time, then
+remove it automatically. Use list_scheduled_tasks to answer questions about those jobs. A removal
+only happens when exactly one copy of the track is in the playlist; otherwise the job ends as
+not_found or duplicate_found and the playlist is left alone.
+You can only READ jobs: you cannot schedule, change or cancel them yet, nor add tracks or shuffle.
+If asked, say you can't do that yet and that the user can do it in the app itself.`;
 
 // ────────────────────────────────────────────────────────────
 // Groq call + manual tool-use loop
@@ -494,20 +544,18 @@ async function callGroq(apiKey: string, messages: Args[], withTools = true) {
 
 Deno.serve(async (req) => {
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) return reply({ error: "Missing authorization" }, 401);
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const groqKey = Deno.env.get("GROQ_API_KEY");
     if (!groqKey) return reply({ error: "GROQ_API_KEY not set" }, 500);
-    const sb = createClient(supabaseUrl, serviceKey);
+    const sb = createAdminClient();
+
+    const auth = await requireUser(req, sb);
+    if (auth instanceof Response) return auth;
+    const userId = auth.userId;
 
     const body = await req.json().catch(() => ({}));
-    const userId: string = body.user_id;
     const incoming: { role: string; text: string }[] = body.messages;
-    if (!userId || !Array.isArray(incoming) || !incoming.length) {
-      return reply({ error: "Missing user_id or messages" }, 400);
+    if (!Array.isArray(incoming) || !incoming.length) {
+      return reply({ error: "Missing messages" }, 400);
     }
 
     const messages: Args[] = [

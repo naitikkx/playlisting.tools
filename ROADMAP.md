@@ -5,38 +5,47 @@
 
 ---
 
-## ▶ RESUME HERE (current state — updated 2026-07-18)
+## ▶ RESUME HERE (current state — updated 2026-12-25)
 
 **Done & deployed:** M0 (backend live) · M1 (live read path) · M2 (add/remove/shuffle/schedule) ·
-M3 (Recharts analytics). **In progress:** M4 (AI chat).
+M3 (Recharts analytics) · M4 Slices 1, 2 (non-streaming) and 3a.
 
+**Built, locally tested, NOT deployed:** the **Scheduler build** (milestone MS below) — placement
+jobs, safe removal, security hardening, light/dark design foundation, scheduling UI, Insights.
+The repo is now ahead of the live project; the old scheduler (`scheduled_tasks` +
+`run-scheduled-tasks`) is what is still running in the cloud.
+
+**NEXT, in this order:**
+1. **Deploy MS** (Naitik, from the checklist in `playlisting-frontend/CLAUDE.md` → Development
+   Commands), then run the six live tests listed under MS on a throwaway playlist. Everything so
+   far was checked against a fake Spotify only, so this is where real behaviour is first seen.
+2. **Browser pass** on the real app, signed in: every screen in both themes at 1024 and 1440 px,
+   keyboard only through the schedule dialog.
+3. **AI chat can schedule** (was M4 Slice 3b's scheduling tools): gated `schedule_placement` and
+   `cancel_job` in `ai-chat`, following `gateRemoveTrack`; `ChatBotPanel`'s confirm card runs the
+   helpers in `utils/placements.ts`. Deliberately last: the tool must be clean before the AI
+   drives it. The read side is already done (`list_scheduled_tasks` reads `placement_jobs`).
+4. Then back to the M4 list: the token diet (`resolve` tool), `shuffle_playlist` gate + undo,
+   `remove_tracks_batch`.
+
+**Earlier M4 state, unchanged:**
 - **M4 Slice 1 ✅** — `ai-chat` edge fn (Groq `llama-3.3-70b-versatile`) + 8 read tools + token
-  logging. WORKING: answers real questions about the user's playlists.
+  logging.
 - **M4 Slice 2 ◑** — `/api/chat` proxy + `ChatBotPanel` wired & working (non-streaming). TODO: streaming.
-- **M4 Slice 3a ✅ (the confirmation gate)** — first gated write tool `remove_track` is live &
-  proven end-to-end: model calls it → `ai-chat` verifies ownership/track-in-playlist IN CODE and
-  returns a `pending_action` (halts the loop) → `ChatBotPanel` shows a Confirm/Cancel card → Confirm
-  runs the real removal via the existing M2 path (`/api/playlist-actions` → `removeTrack`) +
-  `bumpDataVersion()`. No new migration/secret/proxy — reuses M2 for execution.
-  - Also hardened this session: Groq **429 backoff+retry** (`callGroq`, respects `retry-after`);
-    **tool-free wrap-up** call when the loop hits MAX_STEPS (8) so the user gets a real explanation
-    not a canned fail; per-step **tool tracing** in logs; gate errors now split *no-such-id* vs
-    *owned-by-someone-else* (a bad id no longer masquerades as "you don't own it");
-    `find_track_in_playlists` now returns `track_id` + each `playlist_id` so the model passes exact ids.
-- **NEXT = M4 Slice 3b + the token diet.** Two tracks, do the token diet FIRST (it fixes today's
-  pain and makes every tier stretch):
-  1. **Token diet / "resolution slice"** — a single tool `resolve` (name → `{playlist_id, track_ids}`,
-     fuzzy-matched in SQL, scoped to the user) so a removal is ~2 Groq calls not 3–4. The free tier's
-     **12k TPM is shared org-wide across ALL users** (not per-user) — this is the #1 scale bottleneck.
-  2. **Slice 3b** — gate `shuffle_playlist` (+ new `playlist_shuffle_snapshots` table & `undo_shuffle`)
-     and `remove_tracks_batch` (cap ≤20); then scheduling tools (`schedule_removal`, `execute_task` ⚠️,
-     `reschedule_task`, `cancel_task`). Full tool spec in the M4 section below.
+- **M4 Slice 3a ✅ (the confirmation gate)** — `remove_track`: model calls it → `ai-chat` verifies
+  ownership/track-in-playlist IN CODE and returns a `pending_action` (halts the loop) →
+  `ChatBotPanel` shows a Confirm/Cancel card → Confirm runs the real removal via
+  `/api/playlist-actions` → `removeTrack` + `bumpDataVersion()`. Also: Groq 429 backoff+retry,
+  tool-free wrap-up at MAX_STEPS (8), per-step tool tracing, gate errors split *no-such-id* vs
+  *owned-by-someone-else*, `find_track_in_playlists` returns exact ids.
+- The free tier's **12k TPM is shared org-wide across ALL users** — still the #1 scale bottleneck.
 
 **How to restart:** read this file + `playlisting-frontend/CLAUDE.md`, then the code for the piece
 you're on (`ai-chat/index.ts` is the brain; `ChatBotPanel.tsx` renders the gate card). **Provider is
 Groq** (not Gemini/Claude/LangChain) — free tier, `GROQ_API_KEY` secret. **Teaching protocol below
 still applies** (Primer → small-slice Build → Recap; user runs live deploys).
-**Pre-launch TODO:** rotate the `service_role` key (pasted in chat; hardcoded in migrations `003/004`).
+**Pre-launch TODO:** retire the legacy `service_role` key (it is in git history). The MS deploy
+makes that possible without downtime; the order is in `CLAUDE.md` → Pre-launch security TODO.
 
 **Strategy notes from the 2026-07 discussion (not yet built):**
 - **BYO-LLM via MCP = the real cost/scale unlock.** Publishing our tools as a remote MCP server lets
@@ -88,6 +97,8 @@ M0 Go Live ──▶ M1 Live Read ──▶ M2 Manual Write ──▶ M4 AI Chat
 - The AI (M4) is a second front-end to M2's actions — so M2 must come first.
 - Analytics (M3) needs real churn/follower history accumulating, so it can run in parallel
   with M2 once data flows, but not before M1.
+- The Scheduler build (MS) was inserted before the rest of M4 for the same reason M2 came before
+  M4: the AI can only schedule once scheduling exists as a clean, safe manual action.
 
 ---
 
@@ -107,11 +118,12 @@ Auth (Spotify PKCE), DB schema *written*, sync engine *written*, tri-pane UI on 
 - [x] Deploy migration `003` (pg_cron) — automates the 15-min sync
       (verified 2026-07-12: pg_cron + pg_net installed, `sync-playlists-every-15-min` active)
 - [x] Confirm pg_cron job registered & active (run-history check at next :15 boundary)
-- [ ] **Security (pre-launch):** rotate the `service_role` key (pasted in chat + hardcoded in
-      migrations `003` and `004`); then re-run BOTH cron migrations with the fresh key and
-      update `.env.local` publishable key
+- [ ] **Security (pre-launch):** retire the legacy `service_role` key (pasted in chat + was
+      hardcoded in migrations `003` and `004`, so it is in git history). No longer "re-run the
+      cron migrations with a fresh key": MS replaces both with migration `010`, which keeps no key
+      in SQL. Deactivate the legacy keys only after MS is deployed and verified.
 - **Teaches:** the full request path from Spotify → edge function → Postgres → RLS boundaries.
-- **Note:** playlist *discovery* is still unbuilt (we hand-seeded one row) — see product-model notes.
+- **Note:** playlist *discovery* was unbuilt at M0 (we hand-seeded one row); it shipped in M1.
 
 ### ✅ M1 — Live Read Path (replace every mock with real data) — DONE (except Analytics tab → M3)
 *Concept lesson: server components vs client components; where data fetching belongs in App Router.*
@@ -155,6 +167,9 @@ Auth (Spotify PKCE), DB schema *written*, sync engine *written*, tri-pane UI on 
 - **Teaches:** mutations, keeping cache/DB/Spotify in sync, and idempotent scheduled jobs.
 - **Guard:** write actions (add/remove/shuffle/schedule) are only offered for **owned**
   playlists — see the monitored-playlists note below.
+- **Superseded by MS:** the `scheduled_tasks` promise + `run-scheduled-tasks` worker are replaced
+  by `placement_jobs` + `run-placement-jobs`; shuffle now refuses playlists it cannot rebuild in
+  full.
 
 ### ✅ M3 — Analytics (real charts) — DONE (historical backfill deferred)
 *Concept lesson: turning event history into time-series; snapshot what you can't derive,
@@ -197,7 +212,8 @@ derive what you can.*
 - *Search:* `search_spotify_tracks`
 - *Write (⚠️ = confirmation gate):* `add_track`, `remove_track` ⚠️, `remove_tracks_batch` ⚠️
   (code-capped ≤20), `shuffle_playlist` ⚠️, `undo_shuffle`
-- *Scheduling:* `schedule_removal`, `execute_task` ⚠️, `reschedule_task`, `cancel_task`
+- *Scheduling (after MS):* `schedule_placement` ⚠️, `cancel_job` ⚠️ — both run the same
+  `placements` actions the UI uses; changing a removal time can follow as a low-risk tool
 
 **Tiered write safety:** catastrophic+irreversible (delete playlist) = *doesn't exist* ·
 destructive+auditable (remove) = *confirm + track_history* · destructive+snapshotable (shuffle)
@@ -219,9 +235,11 @@ manual button and the AI get undo. `undo_shuffle` restores it (best-effort if me
         `pending_action` → loop halts → Confirm card → runs via M2 `/api/playlist-actions`. Plus
         429 backoff/retry, tool-free wrap-up on step-exhaustion, tracing, granular gate errors,
         and `find_track_in_playlists` returning ids. (No new migration — reused M2.)
-  - [ ] **3b** — gate `shuffle_playlist` + `playlist_shuffle_snapshots` table + `undo_shuffle`;
-        `remove_tracks_batch` (cap ≤20); scheduling tools (`schedule_removal`, `execute_task` ⚠️,
-        `reschedule_task`, `cancel_task`).
+  - [ ] **3b (scheduling first)** — gated `schedule_placement` ⚠️ and `cancel_job` ⚠️ on top of the
+        MS job model (these replace the planned `schedule_removal` / `execute_task` /
+        `reschedule_task` / `cancel_task`, which were designed for the old `scheduled_tasks`).
+        Read side done in MS. Then: gate `shuffle_playlist` + `playlist_shuffle_snapshots` table +
+        `undo_shuffle`; `remove_tracks_batch` (cap ≤20).
   - [ ] **Token diet (do first):** a `resolve` tool (name → `{playlist_id, track_ids}`, SQL fuzzy
         match, user-scoped) to cut a removal from ~3–4 Groq calls to ~2. The 12k-TPM free-tier limit
         is **shared org-wide across all users** — this is the top scale bottleneck, not our code.
@@ -231,6 +249,57 @@ manual button and the AI get undo. `undo_shuffle` restores it (best-effort if me
   guidance only. Identity/RLS scoping means the AI only ever touches the logged-in user's data.
 - **Teaches:** how an LLM safely drives real operations via a fixed tool surface — and how to keep
   it cheap (answers not data) and safe (confirm gates, tiered write safety, guardrails-in-code).
+
+### ◐ MS — Scheduler build (spec parity) — BUILT, NOT DEPLOYED
+*Concept lesson: a job as a state machine; why "look, act, look again" beats trusting an API's
+200; identity from a verified credential instead of a parameter.*
+
+Source: `docs/raw/playlist-scheduler-core-functionalities.md` (10 sections; before this build we
+covered none in full, 7 in part, 3 not at all) and the reference app in
+`docs/raw/playlist-time-capsule/` (behaviour reference only). Decisions: browser reads through
+RLS, every write on the server; phased with one deploy checkpoint; the AI schedules last.
+
+- [x] **Phase 1 — security + scheduler backend** (built): `placement_jobs` + claim RPCs (migration
+      `009`), `placements` and `run-placement-jobs` functions, safe removal, `requireUser` /
+      `requireCron` in every function, cron via Vault (migration `010`), browser write policies
+      dropped, collaborative playlists imported, `item ?? track`.
+- [x] **Phase 2 — design foundation + shell** (built): tokens, light/dark, `components/ui/`,
+      header with Log out, `/dashboard` behind the auth guard.
+- [x] **Phase 3 — scheduling UI** (built): "Schedule a track" dialog, Schedules tab, Remove later.
+- [x] **Phase 4 — Insights** (built): table + tiles + charts with corrected maths, spike alerts.
+- [ ] **Deploy** (Naitik) — checklist in `CLAUDE.md`. Removals pause between `009` and `010`.
+- [ ] **Live tests on a throwaway playlist:** (1) now / top / stay 3 minutes → Scheduled → In
+      playlist → Removed; (2) position 999 on a short playlist lands at the end; (3) add a second
+      copy by hand before removal → Duplicate found, playlist untouched; (4) delete the track by
+      hand → Not found; (5) Undo within 30 s, Cancel a scheduled job, Cancel an in-playlist job
+      (removes at once); (6) worker without the cron secret → 401, someone else's job id → 403.
+- [ ] **Browser pass**, both themes, keyboard only.
+- [ ] **Phase 5 — AI chat can schedule** → tracked as M4 Slice 3b above.
+- **Deliberate differences from the spec:** followers are read on every sync (not once at 06:00
+  UTC), so the UI shows the real last reading time and the spike rule also judges the last
+  completed day; a removal-only job ("Remove later") exists alongside placements; Cancel on a
+  removal-only job only drops the job; Clear finished keeps "needs attention" jobs unless ticked;
+  single jobs can be dismissed.
+- **Teaches:** state machines with claims (`FOR UPDATE SKIP LOCKED`), idempotence by design
+  (never retry an add, always retry a removal), and defence in depth (gateway check + function
+  check + RLS).
+
+**Known follow-ups from MS (none block the deploy):**
+- **Shuffle can still lose tracks** on a playlist over 100 tracks if an append batch fails after
+  the replace, or if someone adds a track between our read and the replace. Fix: save the old
+  order first (`playlist_shuffle_snapshots`, already planned for undo) or reorder in place.
+- **Store artists as an array** at sync time (+ backfill). Top Artists splits a joined string on
+  commas, so "Tyler, The Creator" counts as two; the chart says so in a caption.
+- **The Spotify refresh token is readable by its own user** through the `profiles` SELECT policy.
+  Move it to a table the browser cannot read, or revoke column access.
+- **Delete `run-scheduled-tasks` and drop `scheduled_tasks`** once the migrated jobs have settled.
+- **A collaborative playlist shared by two of our users** belongs to whoever imported it first;
+  the other does not see it. Needs a membership table to fix.
+- **Session length (30 days in the spec)** is a Supabase Auth dashboard setting, not code.
+- A playlist made only of local files reports a sync error on every run (harmless, by design of
+  the "unreadable is not empty" guard).
+- The backend check harness (Deno + Postgres + fake Spotify) lives outside the repo; bring it in
+  if we want CI.
 
 ### ☐ M5 — Realtime Sync
 *Concept lesson: WebSocket subscriptions; optimistic UI vs authoritative server events.*
@@ -258,11 +327,10 @@ manual button and the AI get undo. `undo_shuffle` restores it (best-effort if me
 - **Two curator billing models.** Placements are sold either **time-basis** ("30 days on the
   playlist" — served by scheduled removals) OR **streams-basis** ("keep it until it hits 10k
   streams"). The streams-basis flow needs the AI screenshot→projection feature below (M4).
-- **Playlist discovery is unbuilt.** The sync engine (`sync-playlists/index.ts:407`) only
-  *refreshes playlists already in the `playlists` table* — it never discovers new ones. So we
-  need an **import flow** in M1/M2: for owned playlists call Spotify `GET /me/playlists` and
-  insert rows; for monitored playlists insert the single pasted/searched playlist. Until then,
-  M0 verification seeds one playlist row manually via SQL to smoke-test the engine.
+- **Playlist discovery covers owned and collaborative playlists.** `discoverPlaylists` in
+  `sync-playlists/index.ts` imports them from `GET /me/playlists` (collaborative ones since MS).
+  **Monitored** playlists (someone else's, pasted by link) are still unbuilt: nothing inserts
+  them, and the sync engine only refreshes rows already in `playlists`.
 
 ## UI polish / personalization backlog (additive — do after the read path works)
 
@@ -295,6 +363,9 @@ they're deliberately deferred to a dedicated polish pass after M1's read path is
 
 ## Glossary (grows as we go)
 - **RLS** — Row-Level Security: Postgres rules so each curator only sees their own rows.
+- **Placement job** — one row in `placement_jobs`: add a track, keep it, remove it safely.
+- **Safe removal** — count the copies first; delete only when there is exactly one; read again.
+- **Vault** — Supabase's encrypted secret store inside Postgres; our cron jobs read from it.
 - **Edge Function** — Deno serverless code running close to the DB (our sync engine, later the AI).
 - **pg_cron** — a scheduler living inside Postgres; triggers functions on an interval.
 - **Snapshot ID** — Spotify's version tag for a playlist; lets us skip unchanged playlists.

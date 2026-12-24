@@ -1,9 +1,9 @@
 /**
  * POST /api/sync — trigger a per-user playlist sync.
  *
- * Security: the caller NEVER supplies a user_id. We derive it from the verified
- * session on the server, then invoke the `sync-playlists` Edge Function with the
- * user's own access token. This prevents a client from syncing another user.
+ * Security: nobody supplies a user_id. We check the session here and pass on the
+ * user's own access token; the `sync-playlists` Edge Function verifies that token
+ * and syncs whoever it belongs to. So a client can't sync another user.
  *
  * Body: { discover?: boolean }
  *   discover=true  → import the user's playlists from Spotify first, then sync
@@ -18,7 +18,6 @@ export async function POST(request: Request) {
   const cookieStore = await cookies();
   const supabase = createClient(cookieStore);
 
-  // Verified identity — the source of truth for whose playlists to sync.
   const {
     data: { user },
   } = await supabase.auth.getUser();
@@ -45,11 +44,11 @@ export async function POST(request: Request) {
   const res = await fetch(`${supabaseUrl}/functions/v1/sync-playlists`, {
     method: "POST",
     headers: {
-      // The user's own JWT — passes the Edge Function gateway's auth check.
+      // The user's own JWT — this is what decides whose playlists get synced.
       Authorization: `Bearer ${session.access_token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ user_id: user.id, discover }),
+    body: JSON.stringify({ discover }),
   });
 
   const result = await res.json().catch(() => ({}));

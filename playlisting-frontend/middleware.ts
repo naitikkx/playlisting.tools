@@ -27,9 +27,19 @@ export async function middleware(request: NextRequest) {
   if (
     !user &&
     !request.nextUrl.pathname.startsWith("/login") &&
-    !request.nextUrl.pathname.startsWith("/auth") &&
-    !request.nextUrl.pathname.startsWith("/dashboard") // TODO: Remove after Supabase is configured
+    !request.nextUrl.pathname.startsWith("/auth")
   ) {
+    // An API call is made by our own code, not by someone navigating. Redirecting
+    // it would hand the caller the login PAGE (HTML, status 200) where it expects
+    // JSON, and an expired session would look like a successful request. Answer
+    // in the caller's language instead.
+    if (request.nextUrl.pathname.startsWith("/api/")) {
+      return NextResponse.json(
+        { error: "Your session has expired. Sign in again." },
+        { status: 401 }
+      );
+    }
+
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     return NextResponse.redirect(url);

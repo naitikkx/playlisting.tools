@@ -1,0 +1,41 @@
+# Supabase CLI config. `supabase functions deploy` reads the per-function blocks
+# below, so the right JWT setting ships with every deploy instead of depending
+# on somebody remembering a flag.
+#
+# Only function settings live here on purpose. Do NOT run `supabase config push`
+# with this file: everything not listed would be pushed as a CLI default and
+# could overwrite the Auth settings made in the dashboard.
+project_id = "jqnemicgsjjuvgtackbr"
+
+# ── What verify_jwt does ──
+# With it on, Supabase's gateway rejects a request without a valid
+# `Authorization: Bearer <JWT>` before our code runs. That is a useful first
+# check but not the whole job: it also accepts project API keys, so every
+# function still identifies the caller itself through _shared/auth.ts.
+
+# Called only on behalf of a signed-in user → keep the gateway check on as well.
+[functions.placements]
+verify_jwt = true
+
+[functions.playlist-actions]
+verify_jwt = true
+
+[functions.ai-chat]
+verify_jwt = true
+
+[functions.notes]
+verify_jwt = true
+
+# Called by pg_cron, which sends an `x-cron-secret` header and no JWT at all.
+# The gateway would reject that, so the check is off here and requireCron() is
+# what guards the door.
+[functions.run-placement-jobs]
+verify_jwt = false
+
+[functions.run-scheduled-tasks]
+verify_jwt = false
+
+# Both kinds of caller: cron (secret header) and users (JWT). Must be off for
+# the cron half to get through; the function checks whichever one it is given.
+[functions.sync-playlists]
+verify_jwt = false

@@ -1,9 +1,9 @@
 /**
  * POST /api/playlist-actions — proxy for playlist write operations.
  *
- * Derives the caller's user_id from the verified session (never trusts the
- * client), then forwards the action to the `playlist-actions` Edge Function
- * with the user's own access token.
+ * Checks the session, then forwards the action to the `playlist-actions` Edge
+ * Function with the user's own access token. That token is the identity: the
+ * function verifies it itself, so no user_id is sent.
  *
  * Body: { action: "remove", playlist_id, track_id }
  */
@@ -44,7 +44,7 @@ export async function POST(request: Request) {
       Authorization: `Bearer ${session.access_token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ ...body, user_id: user.id }),
+    body: JSON.stringify(body),
   });
 
   const result = await res.json().catch(() => ({}));

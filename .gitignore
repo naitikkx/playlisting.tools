@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Secrets and local settings, anywhere in the repo
+.env
+.env.*
+!.env.example
+
+# Personal source files for the docs vault (kept on this machine only).
+# Includes docs/raw/playlist-time-capsule/, which has its own .env.
+docs/raw/
+
+# Supabase CLI working files
+playlisting-backend/supabase/.temp/
+playlisting-backend/supabase/.branches/

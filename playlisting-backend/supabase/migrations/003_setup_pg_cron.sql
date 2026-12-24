@@ -2,8 +2,11 @@
 -- Phase 1.3: pg_cron — Schedule the Sync Engine
 -- Run in Supabase SQL Editor AFTER deploying the Edge Function
 --
--- BEFORE RUNNING: Replace <YOUR_SERVICE_ROLE_KEY> with your
--- actual Supabase service role key from Dashboard → Settings → API
+-- SUPERSEDED BY 010_cron_with_vault.sql. Do not run this file on its own.
+-- A real service_role key used to be pasted below. It has been replaced with a
+-- placeholder because a key in a committed file is a leaked key (this one is
+-- still in git history, so it must be rotated). Migration 010 schedules the
+-- jobs with no key in the SQL at all: the secret is read from Supabase Vault.
 -- ============================================================
 
 -- 1. Enable required extensions
@@ -22,7 +25,7 @@ SELECT cron.schedule(
     url    := 'https://jqnemicgsjjuvgtackbr.supabase.co/functions/v1/sync-playlists',
     headers := jsonb_build_object(
       'Content-Type', 'application/json',
-      'Authorization', 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpxbmVtaWNnc2pqdXZndGFja2JyIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4MzczMjY3OCwiZXhwIjoyMDk5MzA4Njc4fQ.XHG8xbLW-0DeGnENZiSi6GJFAU7ZWGY9HB0ahYSXyJw'
+      'Authorization', 'Bearer <REDACTED-SERVICE-ROLE-KEY>'
     ),
     body   := '{}'::jsonb
   ) AS request_id;

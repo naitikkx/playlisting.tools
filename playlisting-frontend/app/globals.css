@@ -1,26 +1,170 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/**
+ * Design tokens
+ *
+ * Every color in the app comes from here. The values switch with `data-theme`
+ * on <html> (set before first paint by the script in app/layout.tsx), and
+ * `@theme inline` below exposes each one to Tailwind, so components write
+ * `bg-surface`, `text-muted`, `border-border`, `bg-accent/10` and never a raw
+ * palette class or hex value.
+ *
+ * Surfaces
+ *   background     page and pane background
+ *   surface        cards, inputs, dialogs, menus (one step above background)
+ *   raised         secondary buttons, chips, skeletons, row hover (`raised/50`)
+ *   raised-hover   hover state of a `raised` control; pair with `foreground` text
+ *   border         dividers and card outlines (decorative)
+ *   border-strong  outlines of form controls (3:1 on background and surface)
+ *   overlay        backdrop behind dialogs
+ * Text
+ *   foreground     primary text
+ *   muted          secondary text, placeholders, icons (4.5:1 up to `raised`)
+ *   on-solid       text or icon on a solid accent / status fill
+ * Accent and status: text, icons, solid fills (with `on-solid`), or a tint
+ * behind their own text at up to `/15`, which keeps 4.5:1 in both themes
+ *   accent, accent-hover, success, warning, danger, info, neutral
+ * Charts (solid marks only; labels use text tokens)
+ *   chart-positive, chart-negative   gain / loss, added / removed
+ *   chart-1, chart-2, chart-3        series colors, assigned in fixed order
+ *   chart-grid, chart-axis, chart-cursor
+ */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --background: #09090b;
+  --surface: #18181b;
+  --raised: #27272a;
+  --raised-hover: #3f3f46;
+  --border: #27272a;
+  --border-strong: #6b6b76;
+  --overlay: rgb(0 0 0 / 0.6);
+
+  --foreground: #f4f4f5;
+  --muted: #a1a1aa;
+  --on-solid: #09090b;
+
+  --accent: #34d399;
+  --accent-hover: #6ee7b7;
+  --success: #34d399;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --info: #60a5fa;
+  --neutral: #a1a1aa;
+
+  --chart-positive: #10b981;
+  --chart-negative: #ef4444;
+  --chart-1: #3b82f6;
+  --chart-2: #d97706;
+  --chart-3: #8b5cf6;
+  --chart-grid: #27272a;
+  --chart-axis: #a1a1aa;
+  --chart-cursor: rgb(255 255 255 / 0.05);
 }
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --background: #f7f7f8;
+  --surface: #ffffff;
+  --raised: #ebebee;
+  --raised-hover: #dddde1;
+  --border: #dddde1;
+  --border-strong: #85858f;
+  --overlay: rgb(24 24 27 / 0.45);
+
+  --foreground: #18181b;
+  --muted: #55555f;
+  --on-solid: #ffffff;
+
+  --accent: #046c4e;
+  --accent-hover: #03543f;
+  --success: #046c4e;
+  --warning: #8a3c0b;
+  --danger: #b01919;
+  --info: #1d4ed8;
+  --neutral: #55555f;
+
+  --chart-positive: #059669;
+  --chart-negative: #dc2626;
+  --chart-1: #2563eb;
+  --chart-2: #d97706;
+  --chart-3: #7c3aed;
+  --chart-grid: #dddde1;
+  --chart-axis: #55555f;
+  --chart-cursor: rgb(24 24 27 / 0.05);
+}
+
+/* `dark:` follows data-theme, not the OS setting. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 @theme inline {
   --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-raised-hover: var(--raised-hover);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-overlay: var(--overlay);
+
   --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-on-solid: var(--on-solid);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-info: var(--info);
+  --color-neutral: var(--neutral);
+
+  --color-chart-positive: var(--chart-positive);
+  --color-chart-negative: var(--chart-negative);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
-}
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+  --animate-overlay-in: overlay-in 150ms ease-out;
+  --animate-pop-in: pop-in 200ms ease-out;
+
+  @keyframes overlay-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.98);
+    }
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@layer base {
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-geist-sans), system-ui, sans-serif;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

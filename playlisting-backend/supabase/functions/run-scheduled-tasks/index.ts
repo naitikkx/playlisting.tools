@@ -1,6 +1,12 @@
 /**
  * Edge Function: run-scheduled-tasks
  *
+ * RETIRED: replaced by run-placement-jobs. Migration 009 stops its cron job and
+ * copies its tasks to placement_jobs. The code stays until scheduled_tasks is
+ * dropped. Two guards make an accidental call harmless, because this worker
+ * deletes every copy of a track without checking: it needs the cron secret, and
+ * it skips tasks that were copied (migrated_at is set).
+ *
  * The worker for the scheduled_tasks queue. pg_cron calls this periodically.
  * It finds pending tasks whose scheduled_for has passed and executes them
  * (currently: "remove"), then marks each completed or failed.
@@ -11,28 +17,17 @@
  * Secrets: SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET
  */
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createAdminClient, json, requireCron } from "../_shared/auth.ts";
 import { SPOTIFY_API, refreshSpotifyToken } from "../_shared/spotify.ts";
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 Deno.serve(async (req) => {
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return json({ error: "Missing authorization" }, 401);
-    }
+    const denied = await requireCron(req);
+    if (denied) return denied;
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const clientId = Deno.env.get("SPOTIFY_CLIENT_ID")!;
     const clientSecret = Deno.env.get("SPOTIFY_CLIENT_SECRET")!;
-    const supabase = createClient(supabaseUrl, serviceKey);
+    const supabase = createAdminClient();
 
     const nowIso = new Date().toISOString();
 
@@ -41,6 +36,7 @@ Deno.serve(async (req) => {
       .from("scheduled_tasks")
       .select("id, user_id, playlist_id, track_id, action_type")
       .eq("status", "pending")
+      .is("migrated_at", null)
       .lte("scheduled_for", nowIso)
       .order("scheduled_for", { ascending: true })
       .limit(50);

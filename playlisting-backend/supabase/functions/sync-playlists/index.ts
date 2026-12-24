@@ -11,7 +11,12 @@
  * 4. If snapshot_id changed → fetch full tracklist, diff, update DB.
  * 5. Log all additions/removals in track_history for analytics.
  *
+ * Two callers, told apart by how they prove who they are:
+ *   pg_cron  `x-cron-secret` header → sweep the stalest playlists of all users
+ *   a user   JWT in Authorization   → sync that user's playlists
+ *
  * Required secrets (set via `supabase secrets set`):
+ *   - CRON_SECRET
  *   - SPOTIFY_CLIENT_ID
  *   - SPOTIFY_CLIENT_SECRET
  *
@@ -20,7 +25,9 @@
  *   - SUPABASE_SERVICE_ROLE_KEY
  */
 
-import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createAdminClient, requireCron, requireUser } from "../_shared/auth.ts";
+import { entryTrack } from "../_shared/spotify.ts";
 
 // ────────────────────────────────────────────────────────────
 // Types
@@ -31,25 +38,34 @@ interface SpotifyPlaylistResponse {
   name: string;
   snapshot_id: string;
   description: string;
-  followers: { total: number };
+  followers?: { total?: number } | null; // not guaranteed, see syncPlaylist
   images: Array<{ url: string }>;
 }
 
-interface SpotifyTrackObject {
+interface SpotifyTrack {
+  id: string | null;
+  name: string;
+  // Optional: a podcast episode in a playlist has neither.
+  artists?: Array<{ name: string }>;
+  album?: { images?: Array<{ url: string; height: number }> };
+}
+
+/** One playlist entry as Spotify sends it (two names for one field, see entryTrack). */
+interface SpotifyPlaylistEntry {
   added_at: string;
   is_local: boolean;
-  track: {
-    id: string | null;
-    name: string;
-    artists: Array<{ name: string }>;
-    album: {
-      images: Array<{ url: string; height: number }>;
-    };
-  } | null;
+  item?: SpotifyTrack | null;
+  track?: SpotifyTrack | null;
+}
+
+/** One playlist entry as the sync logic uses it: always `track`. */
+interface SpotifyTrackObject {
+  added_at: string;
+  track: SpotifyTrack | null;
 }
 
 interface SpotifyPaginatedResponse {
-  items: SpotifyTrackObject[];
+  items: SpotifyPlaylistEntry[];
   next: string | null;
   total: number;
 }
@@ -150,36 +166,59 @@ async function fetchPlaylistMeta(
  * Fetch ALL tracks from a playlist, handling Spotify's pagination.
  * Uses the 2026-standard `/playlists/{id}/items` endpoint.
  * Filters out local files and null tracks (deleted/unavailable).
+ *
+ * The caller compares this list with our database and DELETES what is missing
+ * from it, so "we couldn't read it" must never look like "it is empty". Hence it
+ * throws when:
+ *   - any page fails (Spotify may, for example, refuse to show us the tracks of a
+ *     collaborative playlist somebody else owns), or
+ *   - Spotify says there are entries but we recognised none of them, which is
+ *     what a renamed field would look like. (A playlist of only local files lands
+ *     here too. It reports an error each sync, which costs nothing.)
  */
 async function fetchAllPlaylistItems(
   playlistId: string,
   accessToken: string
 ): Promise<SpotifyTrackObject[]> {
   const allItems: SpotifyTrackObject[] = [];
+  const trackFields = "id,name,artists(name),album(images)";
+  let reported = 0; // how many entries Spotify says or shows there are
   let url: string | null =
-    `${SPOTIFY_API}/playlists/${playlistId}/items?limit=${SPOTIFY_PAGE_LIMIT}&fields=items(added_at,is_local,track(id,name,artists(name),album(images))),next,total`;
+    `${SPOTIFY_API}/playlists/${playlistId}/items?limit=${SPOTIFY_PAGE_LIMIT}&fields=items(added_at,is_local,item(${trackFields}),track(${trackFields})),next,total`;
 
   while (url) {
-    const response = await fetch(url, {
+    const response: Response = await fetch(url, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
     if (!response.ok) {
-      console.error(
+      throw new Error(
         `Spotify GET items failed for ${playlistId}: ${response.status}`
       );
-      break;
     }
 
     const data: SpotifyPaginatedResponse = await response.json();
 
+    if (!Array.isArray(data.items)) {
+      throw new Error(`Spotify sent no item list for ${playlistId}`);
+    }
+    reported = Math.max(reported, data.total ?? 0, data.items.length);
+
     // Filter out local files and tracks with null/missing IDs.
-    const validItems = data.items.filter(
-      (item) => !item.is_local && item.track?.id
-    );
-    allItems.push(...validItems);
+    for (const entry of data.items) {
+      const track = entryTrack(entry);
+      if (!entry?.is_local && track?.id) {
+        allItems.push({ added_at: entry.added_at, track });
+      }
+    }
 
     url = data.next;
+  }
+
+  if (reported > 0 && allItems.length === 0) {
+    throw new Error(
+      `Spotify reports ${reported} items for ${playlistId}, but none were readable tracks`
+    );
   }
 
   return allItems;
@@ -191,6 +230,7 @@ interface SpotifyMePlaylistItem {
   description: string | null;
   images: Array<{ url: string }>;
   owner: { id: string };
+  collaborative: boolean;
 }
 
 interface SpotifyMePlaylistsResponse {
@@ -199,16 +239,19 @@ interface SpotifyMePlaylistsResponse {
 }
 
 /**
- * Discover a user's OWN playlists via GET /me/playlists and upsert them into
- * the `playlists` table. Only playlists the user actually owns are imported
- * (owner.id === their Spotify user id); followed/other playlists are skipped —
- * "monitored" playlists get added explicitly later, not auto-imported here.
+ * Import a user's playlists via GET /me/playlists into the `playlists` table:
+ * the ones they own, plus collaborative ones they can edit. Playlists they
+ * merely follow are skipped, since we couldn't change those.
  *
- * Upsert leaves snapshot_id untouched, so brand-new imports (snapshot NULL)
- * are still correctly detected as "changed" by the subsequent sync step.
- * Returns how many playlists were imported.
+ * A collaborative playlist can appear in the lists of several of our users, but
+ * our table has room for one owner per playlist. First come, first served: a
+ * playlist that is already in the table never changes hands.
+ *
+ * snapshot_id is left alone, so brand-new imports (snapshot NULL) are still seen
+ * as "changed" by the sync step that follows. Returns how many of the user's
+ * playlists were found and are theirs in our table.
  */
-async function discoverOwnedPlaylists(
+async function discoverPlaylists(
   supabase: SupabaseClient,
   userId: string,
   spotifyUserId: string | null,
@@ -217,7 +260,7 @@ async function discoverOwnedPlaylists(
   // Keyed by playlist id → dedupes automatically. Spotify's /me/playlists can
   // return the same playlist across pages, and a batch upsert cannot touch the
   // same conflict target (id) twice in one statement.
-  const owned = new Map<
+  const found = new Map<
     string,
     {
       id: string;
@@ -225,12 +268,13 @@ async function discoverOwnedPlaylists(
       name: string;
       description: string;
       cover_url: string | null;
+      is_collaborative: boolean;
     }
   >();
   let url: string | null = `${SPOTIFY_API}/me/playlists?limit=50`;
 
   while (url) {
-    const response = await fetch(url, {
+    const response: Response = await fetch(url, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     if (!response.ok) {
@@ -240,32 +284,56 @@ async function discoverOwnedPlaylists(
     const data: SpotifyMePlaylistsResponse = await response.json();
     for (const pl of data.items) {
       if (!pl?.id) continue;
-      // Only import playlists the user owns (can edit). Skip followed ones.
-      if (spotifyUserId && pl.owner?.id !== spotifyUserId) continue;
-      owned.set(pl.id, {
+      const isOwner = !spotifyUserId || pl.owner?.id === spotifyUserId;
+      if (!isOwner && !pl.collaborative) continue; // followed only
+      found.set(pl.id, {
         id: pl.id,
         user_id: userId,
         name: pl.name,
         description: pl.description ?? "",
         cover_url: pl.images?.[0]?.url ?? null,
+        is_collaborative: pl.collaborative === true,
       });
     }
     url = data.next;
   }
 
-  const rows = [...owned.values()];
-  if (rows.length > 0) {
+  const rows = [...found.values()];
+  if (rows.length === 0) return 0;
+
+  // Step 1: insert the new ones. ignoreDuplicates = ON CONFLICT DO NOTHING, so a
+  // playlist another user imported earlier stays theirs.
+  const { error: insertErr } = await supabase
+    .from("playlists")
+    .upsert(rows, { onConflict: "id", ignoreDuplicates: true });
+  if (insertErr) {
+    console.error(`Playlist insert failed: ${insertErr.message}`);
+    return 0; // write failed — report 0 imported, not the fetched count
+  }
+
+  // Step 2: refresh name, cover etc. on the ones that are ours.
+  const { data: mine, error: mineErr } = await supabase
+    .from("playlists")
+    .select("id")
+    .eq("user_id", userId);
+  if (mineErr) {
+    console.error(`Loading own playlists failed: ${mineErr.message}`);
+    return 0;
+  }
+  const mineIds = new Set((mine ?? []).map((p) => p.id));
+  const ownRows = rows.filter((r) => mineIds.has(r.id));
+  if (ownRows.length > 0) {
     const { error } = await supabase
       .from("playlists")
-      .upsert(rows, { onConflict: "id" });
+      .upsert(ownRows, { onConflict: "id" });
     if (error) {
       console.error(`Playlist upsert failed: ${error.message}`);
-      return 0; // write failed — report 0 imported, not the fetched count
+      return 0;
     }
   }
 
-  console.log(`Discovered ${rows.length} owned playlists for user ${userId}`);
-  return rows.length;
+  console.log(`Discovered ${ownRows.length} playlists for user ${userId}`);
+  return ownRows.length;
 }
 
 // ────────────────────────────────────────────────────────────
@@ -304,22 +372,37 @@ async function syncPlaylist(
     // One row per playlist per day; a later sync the same day just updates it.
     // Runs on every sync path (even when the tracklist is unchanged) because
     // followers move independently of track churn.
-    await supabase.from("playlist_stats").upsert(
-      {
-        playlist_id: playlist.id,
-        captured_on: new Date().toISOString().slice(0, 10), // YYYY-MM-DD (UTC)
-        follower_count: meta.followers?.total ?? 0,
-        captured_at: new Date().toISOString(), // exact time of THIS reading
-      },
-      { onConflict: "playlist_id,captured_on" }
-    );
+    //
+    // No number from Spotify means no reading, NOT zero followers. Saving a 0
+    // would show up as everybody leaving, and the next real reading as a huge
+    // follower spike. A gap in the chart is the honest result.
+    const followers =
+      typeof meta.followers?.total === "number" ? meta.followers.total : null;
+    if (followers === null) {
+      console.warn(`Spotify sent no follower count for ${playlist.id}; keeping the old one`);
+    } else {
+      await supabase.from("playlist_stats").upsert(
+        {
+          playlist_id: playlist.id,
+          captured_on: new Date().toISOString().slice(0, 10), // YYYY-MM-DD (UTC)
+          follower_count: followers,
+          captured_at: new Date().toISOString(), // exact time of THIS reading
+        },
+        { onConflict: "playlist_id,captured_on" }
+      );
+    }
 
     // ── Step 2: Compare snapshot_id ──
     if (meta.snapshot_id === playlist.snapshot_id) {
-      // No changes — just update last_synced_at so we deprioritize this playlist.
+      // Same tracks. Still save the follower count, which changes on its own, so
+      // the sidebar shows the same number as the reading stored above. And bump
+      // last_synced_at so we deprioritize this playlist.
       await supabase
         .from("playlists")
-        .update({ last_synced_at: new Date().toISOString() })
+        .update({
+          last_synced_at: new Date().toISOString(),
+          ...(followers === null ? {} : { follower_count: followers }),
+        })
         .eq("id", playlist.id);
       return result; // status: "skipped"
     }
@@ -375,8 +458,8 @@ async function syncPlaylist(
         return {
           id,
           title: track.name,
-          artist_name: track.artists.map((a) => a.name).join(", "),
-          album_art_url: track.album.images?.[0]?.url ?? null,
+          artist_name: (track.artists ?? []).map((a) => a.name).join(", "),
+          album_art_url: track.album?.images?.[0]?.url ?? null,
         };
       });
 
@@ -459,7 +542,8 @@ async function syncPlaylist(
         name: meta.name,
         description: meta.description ?? "",
         cover_url: meta.images?.[0]?.url ?? null,
-        follower_count: meta.followers?.total ?? 0,
+        // Left out when unknown, so the stored count stays as it is.
+        ...(followers === null ? {} : { follower_count: followers }),
         last_synced_at: new Date().toISOString(),
       })
       .eq("id", playlist.id);
@@ -474,6 +558,13 @@ async function syncPlaylist(
     result.status = "error";
     result.error = err instanceof Error ? err.message : String(err);
     console.error(`Sync error for ${playlist.id}:`, err);
+    // Move it to the back of the queue. Cron takes the stalest playlists first,
+    // so ones that always fail would otherwise block everyone else's forever.
+    // snapshot_id is not saved, so the next attempt still sees the change.
+    await supabase
+      .from("playlists")
+      .update({ last_synced_at: new Date().toISOString() })
+      .eq("id", playlist.id);
   }
 
   return result;
@@ -521,7 +612,7 @@ async function handleUserSync(
   // Optionally import the user's own playlists first.
   let discovered = 0;
   if (discover) {
-    discovered = await discoverOwnedPlaylists(
+    discovered = await discoverPlaylists(
       supabase,
       userId,
       profile.spotify_user_id,
@@ -575,43 +666,30 @@ async function handleUserSync(
 
 Deno.serve(async (req) => {
   try {
-    // ── Auth: verify the request is from pg_cron or an admin ──
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return new Response(JSON.stringify({ error: "Missing authorization" }), {
-        status: 401,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-
     // ── Initialize Supabase admin client (bypasses RLS) ──
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const spotifyClientId = Deno.env.get("SPOTIFY_CLIENT_ID")!;
     const spotifyClientSecret = Deno.env.get("SPOTIFY_CLIENT_SECRET")!;
+    const supabase = createAdminClient();
 
-    const supabase = createClient(supabaseUrl, supabaseServiceKey);
+    // ── Who is calling? ──
+    // The credential picks the mode, never the body: sweeping everyone's
+    // playlists needs the cron secret, and a user can only sync their own.
+    if (!req.headers.has("x-cron-secret")) {
+      const auth = await requireUser(req, supabase);
+      if (auth instanceof Response) return auth;
 
-    // ── Route by request body ──
-    //   {}                          → cron mode: sweep the global stale batch (default)
-    //   { user_id }                 → sync just this user's playlists, now
-    //   { user_id, discover: true } → import this user's playlists first, then sync
-    let body: { user_id?: string; discover?: boolean } = {};
-    try {
-      body = await req.json();
-    } catch {
-      body = {};
-    }
-
-    if (body.user_id) {
+      // { discover: true } → import this user's playlists first, then sync.
+      const body = await req.json().catch(() => ({}));
       return await handleUserSync(
         supabase,
-        body.user_id,
-        body.discover === true,
+        auth.userId,
+        body?.discover === true,
         spotifyClientId,
         spotifyClientSecret
       );
     }
+    const denied = await requireCron(req);
+    if (denied) return denied;
 
     // ── Fetch playlists that need syncing ──
     // Prioritize the stalest playlists (oldest last_synced_at first).

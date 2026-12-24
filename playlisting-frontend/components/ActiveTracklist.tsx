@@ -11,7 +11,7 @@
 
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Music2,
   Trash2,
@@ -20,65 +20,85 @@ import {
   Shuffle,
   Loader2,
   Clock,
+  ClockCheck,
 } from "lucide-react";
 import { useUIStore } from "@/stores/uiStore";
 import { fetchPlaylistDetail } from "@/utils/supabase/queries";
 import { removeTrack, shufflePlaylist } from "@/utils/actions";
+import { fetchJobs } from "@/utils/placements";
 import { formatCount, relativeTime } from "@/utils/format";
+import { formatDateTime } from "@/utils/jobDisplay";
 import AddTrackSearch from "@/components/AddTrackSearch";
 import ScheduleModal from "@/components/ScheduleModal";
 import type { PlaylistDetail, Track } from "@/types/db";
 
 export default function ActiveTracklist() {
   const activePlaylistId = useUIStore((s) => s.activePlaylistId);
+
+  if (!activePlaylistId) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center text-muted gap-3">
+        <Disc3 className="w-12 h-12 text-muted" />
+        <p className="text-sm font-medium">Select a playlist to view tracks</p>
+        <p className="text-xs text-muted">Choose from the sidebar on the left</p>
+      </div>
+    );
+  }
+
+  // The key gives every playlist its own instance: switching starts clean (tracks,
+  // open dialog, half-finished confirmation), while a refresh of the SAME playlist
+  // only swaps the data and leaves whatever the user is doing alone.
+  return <PlaylistTracks key={activePlaylistId} playlistId={activePlaylistId} />;
+}
+
+function PlaylistTracks({ playlistId }: { playlistId: string }) {
   const dataVersion = useUIStore((s) => s.dataVersion);
   const bumpDataVersion = useUIStore((s) => s.bumpDataVersion);
 
+  /** null until the first load finishes. */
   const [detail, setDetail] = useState<PlaylistDetail | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   // Which track is showing its inline "Remove? / Cancel" confirmation.
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [shuffling, setShuffling] = useState(false);
-  // The track whose schedule-removal modal is open (null = closed).
+  // The track whose "Remove later" dialog is open (null = closed).
   const [scheduleTrack, setScheduleTrack] = useState<Track | null>(null);
+  // Track id → when it is due to leave this playlist.
+  const [removals, setRemovals] = useState<Map<string, string>>(new Map());
 
-  // Which playlist's data is currently loaded — lets a background refresh
-  // (dataVersion bump) update silently instead of flashing skeletons.
-  const loadedIdRef = useRef<string | null>(null);
-
-  // Re-fetch when the selected playlist changes or data is invalidated.
+  // Load on open, and again whenever data is invalidated.
   useEffect(() => {
-    if (!activePlaylistId) {
-      setDetail(null);
-      loadedIdRef.current = null;
-      return;
-    }
     let cancelled = false;
-    setError(null);
-    setActionError(null);
-    setConfirmingId(null);
-    setScheduleTrack(null);
-    // Skeletons only when switching playlists, not on silent refreshes.
-    if (loadedIdRef.current !== activePlaylistId) setLoading(true);
-    fetchPlaylistDetail(activePlaylistId)
+    fetchPlaylistDetail(playlistId)
       .then((d) => {
-        if (!cancelled) {
-          setDetail(d);
-          loadedIdRef.current = activePlaylistId;
-        }
+        if (cancelled) return;
+        setDetail(d);
+        setLoadError(null);
       })
       .catch((err) => {
-        if (!cancelled) setError(err?.message ?? "Failed to load tracks");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) setLoadError(err?.message ?? "Failed to load tracks");
       });
+    // One request for the whole playlist, not one per row. If it fails the rows
+    // just lack their clocks, which is no reason to hide the tracks.
+    fetchJobs(playlistId)
+      .then((jobs) => {
+        if (cancelled) return;
+        setRemovals(
+          new Map(
+            jobs.flatMap((job) =>
+              job.status === "in_playlist" && job.remove_at
+                ? [[job.track_id, job.remove_at] as const]
+                : []
+            )
+          )
+        );
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [activePlaylistId, dataVersion]);
+  }, [playlistId, dataVersion]);
 
   // Optimistically remove a track: update UI instantly, roll back on failure.
   async function handleRemove(trackId: string) {
@@ -113,43 +133,36 @@ export default function ActiveTracklist() {
     }
   }
 
-  // ── No playlist selected ──
-  if (!activePlaylistId) {
+  // ── Error (only when there is nothing to show; see the bar below) ──
+  if (loadError && !detail) {
     return (
-      <div className="h-full flex flex-col items-center justify-center text-zinc-600 gap-3">
-        <Disc3 className="w-12 h-12 text-zinc-700" />
-        <p className="text-sm font-medium">Select a playlist to view tracks</p>
-        <p className="text-xs text-zinc-700">Choose from the sidebar on the left</p>
+      <div className="h-full flex flex-col items-center justify-center text-danger gap-3">
+        <AlertCircle className="w-8 h-8" />
+        <p className="text-sm">{loadError}</p>
       </div>
     );
   }
 
-  // ── Error ──
-  if (error) {
-    return (
-      <div className="h-full flex flex-col items-center justify-center text-red-400 gap-3">
-        <AlertCircle className="w-8 h-8" />
-        <p className="text-sm">{error}</p>
-      </div>
-    );
-  }
+  const barMessage =
+    actionError ??
+    (loadError ? "Could not refresh. These tracks may be out of date." : null);
 
   return (
     <div className="h-full flex flex-col">
       {/* Playlist header */}
-      <div className="px-5 py-4 border-b border-zinc-800/50 flex items-start justify-between gap-4">
-        {loading || !detail ? (
+      <div className="px-5 py-4 border-b border-border flex items-start justify-between gap-4">
+        {!detail ? (
           <div className="animate-pulse space-y-2">
-            <div className="h-5 bg-zinc-800 rounded w-48" />
-            <div className="h-3 bg-zinc-800/60 rounded w-64" />
+            <div className="h-5 bg-raised rounded w-48" />
+            <div className="h-3 bg-raised/60 rounded w-64" />
           </div>
         ) : (
           <>
             <div className="min-w-0">
-              <h2 className="text-lg font-bold text-white truncate">
+              <h2 className="text-lg font-bold text-foreground truncate">
                 {detail.name}
               </h2>
-              <p className="text-xs text-zinc-500 mt-1">
+              <p className="text-xs text-muted mt-1">
                 {detail.tracks.length} tracks ·{" "}
                 {formatCount(detail.follower_count)} followers · Last synced{" "}
                 {relativeTime(detail.last_synced_at)}
@@ -160,7 +173,7 @@ export default function ActiveTracklist() {
                 onClick={handleShuffle}
                 disabled={shuffling || detail.tracks.length < 2}
                 title="Shuffle playlist order"
-                className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-default transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-raised text-foreground hover:bg-raised-hover disabled:opacity-50 disabled:cursor-default transition-colors cursor-pointer"
               >
                 {shuffling ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -175,16 +188,16 @@ export default function ActiveTracklist() {
         )}
       </div>
 
-      {/* Transient action error (e.g. a failed remove that rolled back) */}
-      {actionError && (
-        <div className="px-5 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-400 flex items-center gap-2">
+      {/* A failed action (e.g. a remove that rolled back) or a failed refresh */}
+      {barMessage && (
+        <div role="alert" className="px-5 py-2 bg-danger/10 border-b border-danger/20 text-xs text-danger flex items-center gap-2">
           <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
-          {actionError}
+          {barMessage}
         </div>
       )}
 
       {/* Column headers */}
-      <div className="grid grid-cols-[40px_1fr_1fr_150px] gap-3 px-5 py-2 border-b border-zinc-800/30 text-[11px] font-medium text-zinc-600 uppercase tracking-wider">
+      <div className="grid grid-cols-[40px_1fr_1fr_150px] gap-3 px-5 py-2 border-b border-border text-[11px] font-medium text-muted uppercase tracking-wider">
         <span className="text-center">#</span>
         <span>Title</span>
         <span>Artist</span>
@@ -193,35 +206,35 @@ export default function ActiveTracklist() {
 
       {/* Track list */}
       <div className="flex-1 overflow-y-auto">
-        {loading || !detail ? (
+        {!detail ? (
           // Loading skeletons
           Array.from({ length: 10 }).map((_, i) => (
             <div
               key={i}
               className="grid grid-cols-[40px_1fr_1fr_150px] gap-3 px-5 py-2 items-center animate-pulse"
             >
-              <div className="h-3 w-3 bg-zinc-800 rounded mx-auto" />
+              <div className="h-3 w-3 bg-raised rounded mx-auto" />
               <div className="flex items-center gap-3">
-                <div className="w-8 h-8 rounded bg-zinc-800 flex-shrink-0" />
-                <div className="h-3 bg-zinc-800 rounded w-32" />
+                <div className="w-8 h-8 rounded bg-raised flex-shrink-0" />
+                <div className="h-3 bg-raised rounded w-32" />
               </div>
-              <div className="h-3 bg-zinc-800/60 rounded w-24" />
-              <div className="h-3 bg-zinc-800/60 rounded w-16" />
+              <div className="h-3 bg-raised/60 rounded w-24" />
+              <div className="h-3 bg-raised/60 rounded w-16" />
             </div>
           ))
         ) : detail.tracks.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-zinc-600 gap-2 py-16">
-            <Music2 className="w-8 h-8 text-zinc-700" />
+          <div className="h-full flex flex-col items-center justify-center text-muted gap-2 py-16">
+            <Music2 className="w-8 h-8 text-muted" />
             <p className="text-sm">This playlist has no tracks.</p>
           </div>
         ) : (
           detail.tracks.map((row, i) => (
             <div
               key={row.track.id}
-              className="group relative grid grid-cols-[40px_1fr_1fr_150px] gap-3 px-5 py-2 hover:bg-zinc-800/40 transition-colors items-center"
+              className="group relative grid grid-cols-[40px_1fr_1fr_150px] gap-3 px-5 py-2 hover:bg-raised/40 transition-colors items-center"
             >
               {/* Position (the M2 write pass will add remove/reorder controls here) */}
-              <span className="text-center text-xs text-zinc-600">{i + 1}</span>
+              <span className="text-center text-xs text-muted">{i + 1}</span>
 
               {/* Title + album art */}
               <div className="flex items-center gap-3 min-w-0">
@@ -233,22 +246,23 @@ export default function ActiveTracklist() {
                     className="w-8 h-8 rounded object-cover flex-shrink-0"
                   />
                 ) : (
-                  <div className="w-8 h-8 rounded bg-zinc-800 flex-shrink-0 flex items-center justify-center">
-                    <Music2 className="w-3 h-3 text-white/70" />
+                  <div className="w-8 h-8 rounded bg-raised flex-shrink-0 flex items-center justify-center">
+                    <Music2 className="w-3 h-3 text-muted" />
                   </div>
                 )}
-                <span className="text-sm text-zinc-200 truncate group-hover:text-white transition-colors">
+                <span className="text-sm text-foreground truncate">
                   {row.track.title}
                 </span>
               </div>
 
               {/* Artist */}
-              <span className="text-sm text-zinc-500 truncate">
+              <span className="text-sm text-muted truncate">
                 {row.track.artist_name}
               </span>
 
-              {/* Added date + hover actions (schedule / remove) */}
-              <div className="flex items-center justify-end gap-2">
+              {/* Added date + actions. The actions keep their space while hidden, so
+                  Tab can reach them and nothing shifts when they appear. */}
+              <div className="flex items-center justify-between gap-2">
                 {confirmingId === row.track.id ? (
                   <div className="flex items-center gap-2.5">
                     <button
@@ -256,34 +270,33 @@ export default function ActiveTracklist() {
                         handleRemove(row.track.id);
                         setConfirmingId(null);
                       }}
-                      className="text-[11px] font-medium text-red-400 hover:text-red-300 cursor-pointer"
+                      className="text-[11px] font-medium text-danger hover:underline cursor-pointer"
                     >
                       Remove
                     </button>
                     <button
                       onClick={() => setConfirmingId(null)}
-                      className="text-[11px] text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                      className="text-[11px] text-muted hover:text-foreground cursor-pointer"
                     >
                       Cancel
                     </button>
                   </div>
                 ) : (
                   <>
-                    <span className="text-xs text-zinc-600">
+                    <span className="text-xs text-muted whitespace-nowrap">
                       {relativeTime(row.added_at)}
                     </span>
-                    <div className="hidden group-hover:flex items-center gap-2">
-                      <button
+                    <div className="flex items-center">
+                      <RemoveLaterButton
+                        title={row.track.title}
+                        removeAt={removals.get(row.track.id)}
                         onClick={() => setScheduleTrack(row.track)}
-                        title="Schedule removal for later"
-                        className="text-zinc-400 hover:text-amber-400 transition-colors cursor-pointer"
-                      >
-                        <Clock className="w-4 h-4" />
-                      </button>
+                      />
                       <button
                         onClick={() => setConfirmingId(row.track.id)}
                         title="Remove now"
-                        className="text-zinc-400 hover:text-red-400 transition-colors cursor-pointer"
+                        aria-label={`Remove ${row.track.title} now`}
+                        className={`rounded-md p-1.5 text-muted hover:text-danger cursor-pointer ${REVEAL}`}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -305,5 +318,43 @@ export default function ActiveTracklist() {
         />
       )}
     </div>
+  );
+}
+
+// Row actions stay out of the way until the row is hovered or focused, and are
+// always visible on touch screens, which have no hover.
+const REVEAL =
+  "opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100";
+
+/**
+ * The clock on a row. With a removal pending it doubles as the indicator: always
+ * visible, with a check in the clock so it doesn't depend on color, and pressing
+ * it changes the time. One icon with one meaning, instead of two side by side.
+ */
+function RemoveLaterButton({
+  title,
+  removeAt,
+  onClick,
+}: {
+  title: string;
+  removeAt: string | undefined;
+  onClick: () => void;
+}) {
+  const Icon = removeAt ? ClockCheck : Clock;
+  return (
+    <button
+      onClick={onClick}
+      title={removeAt ? `Leaves ${formatDateTime(removeAt)}` : "Remove later"}
+      aria-label={
+        removeAt
+          ? `${title} leaves ${formatDateTime(removeAt)}. Change removal time`
+          : `Remove ${title} later`
+      }
+      className={`rounded-md p-1.5 hover:text-warning cursor-pointer ${
+        removeAt ? "text-warning" : `text-muted ${REVEAL}`
+      }`}
+    >
+      <Icon className="w-4 h-4" aria-hidden />
+    </button>
   );
 }

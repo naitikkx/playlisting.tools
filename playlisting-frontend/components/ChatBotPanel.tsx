@@ -10,7 +10,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Send, Bot, User, Sparkles, Zap, Loader2, Trash2, Check, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  CheckCircle2,
+  Loader2,
+  Send,
+  Sparkles,
+  Trash2,
+  User,
+  X,
+  Zap,
+} from "lucide-react";
 import { removeTrack } from "@/utils/actions";
 import { useUIStore } from "@/stores/uiStore";
 
@@ -28,6 +40,8 @@ interface Message {
   id: string;
   role: "assistant" | "user";
   content: string;
+  /** Set on outcomes; adds a status icon before the text. */
+  tone?: "success" | "error";
   /** If set, this message renders as a confirm/cancel card instead of text. */
   pending?: PendingAction;
   /** Once the user has acted on `pending`, the card locks to this outcome. */
@@ -93,11 +107,16 @@ export default function ChatBotPanel() {
       const reply =
         data?.reply ??
         (data?.error
-          ? `⚠️ ${data.error}${data.details ? ` — ${data.details}` : ""}`
-          : "⚠️ No response.");
+          ? `${data.error}${data.details ? ` — ${data.details}` : ""}`
+          : "No response.");
       setMessages((m) => [
         ...m,
-        { id: newId(), role: "assistant", content: reply },
+        {
+          id: newId(),
+          role: "assistant",
+          content: reply,
+          tone: data?.reply == null ? "error" : undefined,
+        },
       ]);
     } catch (err) {
       setMessages((m) => [
@@ -105,7 +124,8 @@ export default function ChatBotPanel() {
         {
           id: newId(),
           role: "assistant",
-          content: `⚠️ ${err instanceof Error ? err.message : "Request failed"}`,
+          content: err instanceof Error ? err.message : "Request failed",
+          tone: "error",
         },
       ]);
     } finally {
@@ -125,7 +145,8 @@ export default function ChatBotPanel() {
           .concat({
             id: newId(),
             role: "assistant",
-            content: `✅ Removed “${pa.track_label}” from “${pa.playlist_name}”.`,
+            content: `Removed “${pa.track_label}” from “${pa.playlist_name}”.`,
+            tone: "success",
           })
       );
       bumpDataVersion(); // refresh the tracklist / history panels
@@ -134,7 +155,8 @@ export default function ChatBotPanel() {
         m.concat({
           id: newId(),
           role: "assistant",
-          content: `⚠️ Couldn't remove it — ${err instanceof Error ? err.message : "request failed"}.`,
+          content: `Couldn't remove it — ${err instanceof Error ? err.message : "request failed"}.`,
+          tone: "error",
         })
       );
     } finally {
@@ -151,15 +173,15 @@ export default function ChatBotPanel() {
   }
 
   return (
-    <div className="h-full flex flex-col bg-zinc-950">
+    <div className="h-full flex flex-col bg-background">
       {/* Header */}
-      <div className="px-4 py-3 border-b border-zinc-800/50 flex items-center gap-3">
-        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/10">
-          <Sparkles className="w-4 h-4 text-white" />
+      <div className="px-4 py-3 border-b border-border flex items-center gap-3">
+        <div className="w-8 h-8 rounded-lg bg-accent flex items-center justify-center">
+          <Sparkles className="w-4 h-4 text-on-solid" />
         </div>
         <div>
-          <h2 className="text-sm font-semibold text-zinc-200">AI Assistant</h2>
-          <p className="text-[10px] text-emerald-500 flex items-center gap-1">
+          <h2 className="text-sm font-semibold text-foreground">AI Assistant</h2>
+          <p className="text-[10px] text-accent flex items-center gap-1">
             <Zap className="w-2.5 h-2.5" />
             Online · Asks before changes (M4)
           </p>
@@ -175,31 +197,31 @@ export default function ChatBotPanel() {
           >
             <div
               className={`w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 mt-0.5 ${
-                msg.role === "assistant" ? "bg-emerald-500/15" : "bg-zinc-700"
+                msg.role === "assistant" ? "bg-accent/15" : "bg-raised-hover"
               }`}
             >
               {msg.role === "assistant" ? (
-                <Bot className="w-3.5 h-3.5 text-emerald-400" />
+                <Bot className="w-3.5 h-3.5 text-accent" />
               ) : (
-                <User className="w-3.5 h-3.5 text-zinc-400" />
+                <User className="w-3.5 h-3.5 text-muted" />
               )}
             </div>
 
             <div
               className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-sm leading-relaxed ${
                 msg.role === "assistant"
-                  ? "bg-zinc-900 text-zinc-300 rounded-tl-md border border-zinc-800/50"
-                  : "bg-emerald-600/20 text-emerald-100 rounded-tr-md border border-emerald-500/20"
+                  ? "bg-surface text-foreground rounded-tl-md border border-border"
+                  : "bg-accent/15 text-foreground rounded-tr-md border border-accent/20"
               }`}
             >
               {msg.pending ? (
                 <div className="space-y-2.5">
                   <div className="flex items-start gap-2">
-                    <Trash2 className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
-                    <p className="whitespace-pre-wrap text-zinc-200">{msg.content}</p>
+                    <Trash2 className="w-4 h-4 text-danger flex-shrink-0 mt-0.5" />
+                    <p className="whitespace-pre-wrap text-foreground">{msg.content}</p>
                   </div>
                   {msg.resolved ? (
-                    <p className="text-xs text-zinc-500">
+                    <p className="text-xs text-muted">
                       {msg.resolved === "confirmed" ? "Confirmed." : "Cancelled."}
                     </p>
                   ) : (
@@ -207,7 +229,7 @@ export default function ChatBotPanel() {
                       <button
                         onClick={() => confirmPending(msg.id, msg.pending!)}
                         disabled={confirming}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-danger hover:bg-danger/90 text-on-solid text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default"
                       >
                         {confirming ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -219,13 +241,22 @@ export default function ChatBotPanel() {
                       <button
                         onClick={() => cancelPending(msg.id)}
                         disabled={confirming}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-raised hover:bg-raised-hover text-foreground text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <X className="w-3.5 h-3.5" />
                         Cancel
                       </button>
                     </div>
                   )}
+                </div>
+              ) : msg.tone ? (
+                <div className="flex items-start gap-2">
+                  {msg.tone === "error" ? (
+                    <AlertTriangle className="w-4 h-4 text-warning flex-shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-success flex-shrink-0 mt-0.5" />
+                  )}
+                  <p className="min-w-0 whitespace-pre-wrap">{msg.content}</p>
                 </div>
               ) : (
                 <p className="whitespace-pre-wrap">{msg.content}</p>
@@ -236,10 +267,10 @@ export default function ChatBotPanel() {
 
         {loading && (
           <div className="flex gap-2.5">
-            <div className="w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 mt-0.5 bg-emerald-500/15">
-              <Bot className="w-3.5 h-3.5 text-emerald-400" />
+            <div className="w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 mt-0.5 bg-accent/15">
+              <Bot className="w-3.5 h-3.5 text-accent" />
             </div>
-            <div className="px-3.5 py-2.5 rounded-2xl rounded-tl-md bg-zinc-900 border border-zinc-800/50 text-zinc-500 flex items-center gap-2">
+            <div className="px-3.5 py-2.5 rounded-2xl rounded-tl-md bg-surface border border-border text-muted flex items-center gap-2">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span className="text-xs">Thinking…</span>
             </div>
@@ -248,8 +279,8 @@ export default function ChatBotPanel() {
       </div>
 
       {/* Input */}
-      <div className="p-3 border-t border-zinc-800/50">
-        <div className="flex items-center gap-2 bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-1 focus-within:border-emerald-500/40 focus-within:ring-1 focus-within:ring-emerald-500/20 transition-all">
+      <div className="p-3 border-t border-border">
+        <div className="flex items-center gap-2 bg-surface border border-border-strong rounded-xl px-3 py-1 focus-within:border-accent focus-within:ring-1 focus-within:ring-accent transition-colors">
           <input
             type="text"
             value={input}
@@ -258,18 +289,20 @@ export default function ChatBotPanel() {
               if (e.key === "Enter") send();
             }}
             disabled={loading}
+            aria-label="Message the AI assistant"
             placeholder="Ask about your playlists..."
-            className="flex-1 bg-transparent text-sm text-zinc-300 placeholder:text-zinc-600 py-2 focus:outline-none disabled:opacity-60"
+            className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted py-2 focus:outline-none disabled:opacity-60"
           />
           <button
             onClick={send}
             disabled={loading || !input.trim()}
-            className="p-2 rounded-lg hover:bg-emerald-500/10 transition-colors group cursor-pointer disabled:opacity-40 disabled:cursor-default"
+            aria-label="Send message"
+            className="p-2 rounded-lg hover:bg-accent/10 transition-colors group cursor-pointer disabled:opacity-40 disabled:cursor-default"
           >
-            <Send className="w-4 h-4 text-zinc-500 group-hover:text-emerald-400 transition-colors" />
+            <Send className="w-4 h-4 text-muted group-hover:text-accent transition-colors" />
           </button>
         </div>
-        <p className="text-[10px] text-zinc-700 mt-1.5 text-center">
+        <p className="text-[10px] text-muted mt-1.5 text-center">
           Answers questions & can remove tracks — always confirms first.
         </p>
       </div>

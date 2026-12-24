@@ -1,8 +1,8 @@
 /**
  * POST /api/chat — proxy for the AI chat loop.
  *
- * Derives the caller's user_id from the verified session (never trusts the
- * client), then forwards the conversation to the `ai-chat` Edge Function.
+ * Checks the session, then forwards the conversation to the `ai-chat` Edge
+ * Function with the user's own access token, which is how it knows the caller.
  *
  * Body: { messages: [{ role: "user"|"assistant", text }] }
  */
@@ -47,7 +47,7 @@ export async function POST(request: Request) {
       Authorization: `Bearer ${session.access_token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ user_id: user.id, messages }),
+    body: JSON.stringify({ messages }),
   });
 
   const result = await res.json().catch(() => ({}));

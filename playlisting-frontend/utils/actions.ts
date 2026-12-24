@@ -12,8 +12,9 @@ async function postAction(body: Record<string, unknown>) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  // null = the body was not JSON (see the same check in utils/placements.ts).
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data === null) {
     const msg = data?.error ?? "Action failed";
     // Surface Spotify's own message so we can see *why* a request was rejected.
     throw new Error(data?.details ? `${msg} — ${data.details}` : msg);
@@ -21,10 +22,34 @@ async function postAction(body: Record<string, unknown>) {
   return data;
 }
 
-/** Search Spotify's catalog for tracks matching a query. */
+/** One batch of search results, and where the next batch starts. */
+export interface SearchPage {
+  results: SearchTrack[];
+  /** Pass this as `offset` to get the next batch. null = there are no more. */
+  nextOffset: number | null;
+}
+
+/**
+ * Search Spotify's catalog for tracks, one batch at a time.
+ *
+ * Spotify returns at most 10 tracks per request, so a long result list is built
+ * by asking again: start with offset 0, then keep passing `nextOffset` back in
+ * until it is null. The search box does this as the user scrolls.
+ */
+export async function searchTracksPage(
+  query: string,
+  offset = 0
+): Promise<SearchPage> {
+  const data = await postAction({ action: "search", query, offset });
+  return {
+    results: (data?.results ?? []) as SearchTrack[],
+    nextOffset: typeof data?.next_offset === "number" ? data.next_offset : null,
+  };
+}
+
+/** The first batch only. Use searchTracksPage when the list should keep going. */
 export async function searchTracks(query: string): Promise<SearchTrack[]> {
-  const data = await postAction({ action: "search", query });
-  return (data?.results ?? []) as SearchTrack[];
+  return (await searchTracksPage(query)).results;
 }
 
 /**

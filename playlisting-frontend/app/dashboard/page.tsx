@@ -4,11 +4,11 @@
  * Full-screen, IDE-like viewport using react-resizable-panels.
  * Structure:
  *   ┌─────────────────────────────────────────────────────────┐
- *   │ Global Header                               [📝 toggle]│
+ *   │ Global Header                                   actions │
  *   ├──────────┬──────────────────────────┬──────────────────┤
- *   │          │ [Dashboard][Analytics]   │                  │
- *   │ Playlist │ [History]               │  AI Assistant    │
- *   │ Sidebar  │                         │  Chat Panel      │
+ *   │          │ [Tracks][Insights]       │                  │
+ *   │ Playlist │ [History][Schedules]     │  AI Assistant    │
+ *   │ Sidebar  │                         │  (switched off)  │
  *   │          │ Active Content          │                  │
  *   │          ├─────────────────────────┤                  │
  *   │          │ Notes (collapsible)     │                  │
@@ -27,21 +27,37 @@ import {
   BarChart3,
   History,
   CalendarClock,
+  CalendarPlus,
   StickyNote,
   PanelBottomClose,
   PanelBottomOpen,
-  Radio,
 } from "lucide-react";
 import { useUIStore, type MiddleTab } from "@/stores/uiStore";
 
 import PlaylistSidebar from "@/components/PlaylistSidebar";
 import ActiveTracklist from "@/components/ActiveTracklist";
-import AnalyticsPanel from "@/components/AnalyticsPanel";
+import InsightsPanel from "@/components/InsightsPanel";
+import { InsightsTabDot } from "@/components/insights/SpikeIndicators";
 import HistoryPanel from "@/components/HistoryPanel";
 import SchedulesPanel from "@/components/SchedulesPanel";
 import ChatBotPanel from "@/components/ChatBotPanel";
 import NotesPanel from "@/components/NotesPanel";
+import { BrandMark } from "@/components/Brand";
+import ThemeToggle from "@/components/ThemeToggle";
+import UserMenu from "@/components/UserMenu";
 import LoginSyncTrigger from "@/components/LoginSyncTrigger";
+import SchedulePlacementDialog from "@/components/SchedulePlacementDialog";
+
+// ────────────────────────────────────────────────────────────
+// AI Assistant switch
+//
+// The chat pane on the right is turned OFF for now: the tool itself is being
+// finished first, and the assistant gets its scheduling tools in a later pass.
+// Nothing was deleted (ChatBotPanel, /api/chat and the ai-chat function are all
+// still there). Set this to true to bring the pane back.
+// ────────────────────────────────────────────────────────────
+
+const AI_ASSISTANT_ENABLED = false;
 
 // ────────────────────────────────────────────────────────────
 // Tab Configuration
@@ -49,7 +65,7 @@ import LoginSyncTrigger from "@/components/LoginSyncTrigger";
 
 const tabs: { id: MiddleTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "dashboard", label: "Tracks", icon: LayoutDashboard },
-  { id: "analytics", label: "Analytics", icon: BarChart3 },
+  { id: "analytics", label: "Insights", icon: BarChart3 },
   { id: "history", label: "History", icon: History },
   { id: "schedules", label: "Schedules", icon: CalendarClock },
 ];
@@ -60,16 +76,20 @@ const tabs: { id: MiddleTab; label: string; icon: React.ComponentType<{ classNam
 
 function VerticalHandle() {
   return (
-    <Separator className="w-[5px] bg-zinc-900 hover:bg-emerald-500/20 active:bg-emerald-500/30 transition-colors duration-200 flex items-center justify-center group relative">
-      <div className="w-[1.5px] h-10 rounded-full bg-zinc-800 group-hover:bg-emerald-500/50 group-active:bg-emerald-400 transition-colors" />
+    <Separator
+      aria-label="Resize panes"
+      className="w-[5px] bg-surface hover:bg-accent/20 active:bg-accent/30 transition-colors duration-200 flex items-center justify-center group relative">
+      <div className="w-[1.5px] h-10 rounded-full bg-raised group-hover:bg-accent/50 group-active:bg-accent transition-colors" />
     </Separator>
   );
 }
 
 function HorizontalHandle() {
   return (
-    <Separator className="h-[5px] bg-zinc-900 hover:bg-emerald-500/20 active:bg-emerald-500/30 transition-colors duration-200 flex items-center justify-center group">
-      <div className="h-[1.5px] w-10 rounded-full bg-zinc-800 group-hover:bg-emerald-500/50 group-active:bg-emerald-400 transition-colors" />
+    <Separator
+      aria-label="Resize notes"
+      className="h-[5px] bg-surface hover:bg-accent/20 active:bg-accent/30 transition-colors duration-200 flex items-center justify-center group">
+      <div className="h-[1.5px] w-10 rounded-full bg-raised group-hover:bg-accent/50 group-active:bg-accent transition-colors" />
     </Separator>
   );
 }
@@ -85,7 +105,7 @@ function ActiveWindowRenderer() {
     case "dashboard":
       return <ActiveTracklist />;
     case "analytics":
-      return <AnalyticsPanel />;
+      return <InsightsPanel />;
     case "history":
       return <HistoryPanel />;
     case "schedules":
@@ -105,53 +125,71 @@ export default function DashboardPage() {
     setActiveMiddleTab,
     isBottomPanelOpen,
     toggleBottomPanel,
+    openScheduleDialog,
   } = useUIStore();
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-zinc-950 overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-background overflow-hidden">
       {/* Invisible: fires a one-time sync after a fresh login (?login=1). */}
       <LoginSyncTrigger />
+      {/* Opened from anywhere through uiStore.openScheduleDialog(). */}
+      <SchedulePlacementDialog />
 
       {/* ── Global Header ── */}
-      <header className="h-12 flex-shrink-0 border-b border-zinc-800/50 flex items-center justify-between px-4 bg-zinc-950">
+      <header className="h-12 flex-shrink-0 border-b border-border flex items-center justify-between px-4 bg-background">
         {/* Left: Logo */}
         <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/10">
-            <Radio className="w-3.5 h-3.5 text-white" />
-          </div>
-          <span className="text-sm font-bold text-zinc-200 tracking-tight">
+          <BrandMark size={28} />
+          <span className="text-sm font-bold text-foreground tracking-tight">
             Playlisting Tools
           </span>
-          <span className="text-[10px] bg-emerald-500/10 text-emerald-400 px-1.5 py-0.5 rounded font-medium">
+          <span className="text-[10px] bg-accent/10 text-accent px-1.5 py-0.5 rounded font-medium">
             BETA
           </span>
         </div>
 
-        {/* Right: Notes Toggle */}
-        <button
-          onClick={toggleBottomPanel}
-          className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
-            isBottomPanelOpen
-              ? "bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/15"
-              : "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800"
-          }`}
-        >
-          {isBottomPanelOpen ? (
-            <PanelBottomClose className="w-3.5 h-3.5" />
-          ) : (
-            <PanelBottomOpen className="w-3.5 h-3.5" />
-          )}
-          <StickyNote className="w-3 h-3" />
-          Notes
-        </button>
+        {/* Right: primary action, then view controls */}
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={openScheduleDialog}
+            className="mr-1.5 flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold px-3 py-1.5 rounded-lg bg-accent text-on-solid hover:bg-accent-hover transition-colors cursor-pointer"
+          >
+            <CalendarPlus className="w-3.5 h-3.5" />
+            Schedule a track
+          </button>
+          <button
+            onClick={toggleBottomPanel}
+            aria-pressed={isBottomPanelOpen}
+            className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
+              isBottomPanelOpen
+                ? "bg-accent/10 text-accent hover:bg-accent/15"
+                : "text-muted hover:text-foreground hover:bg-raised"
+            }`}
+          >
+            {isBottomPanelOpen ? (
+              <PanelBottomClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelBottomOpen className="w-3.5 h-3.5" />
+            )}
+            <StickyNote className="w-3 h-3" />
+            Notes
+          </button>
+          <ThemeToggle />
+          <UserMenu />
+        </div>
       </header>
 
       {/* ── Main Tri-Pane Layout ── */}
       <div className="flex-1 overflow-hidden">
-        <Group orientation="horizontal" id="main-layout">
+        {/* The id differs with and without the chat pane, so sizes remembered
+            for three panes are never applied to two. */}
+        <Group
+          orientation="horizontal"
+          id={AI_ASSISTANT_ENABLED ? "main-layout" : "main-layout-no-chat"}
+        >
           {/* ──── Left Panel: Playlist Sidebar ──── */}
           <Panel defaultSize="20" minSize="15" maxSize="30">
-            <div className="h-full overflow-hidden border-r border-zinc-800/50">
+            <div className="h-full overflow-hidden border-r border-border">
               <PlaylistSidebar />
             </div>
           </Panel>
@@ -159,7 +197,7 @@ export default function DashboardPage() {
           <VerticalHandle />
 
           {/* ──── Middle Panel: Tabs + Content + Notes ──── */}
-          <Panel defaultSize="55" minSize="40">
+          <Panel defaultSize={AI_ASSISTANT_ENABLED ? "55" : "80"} minSize="40">
             <Group
               orientation="vertical"
               id="middle-layout"
@@ -169,29 +207,34 @@ export default function DashboardPage() {
               <Panel defaultSize={isBottomPanelOpen ? "75" : "100"} minSize="50">
                 <div className="h-full flex flex-col overflow-hidden">
                   {/* Tab Bar */}
-                  <div className="flex-shrink-0 border-b border-zinc-800/50 flex items-center px-2 bg-zinc-950">
+                  <nav
+                    aria-label="Playlist views"
+                    className="flex-shrink-0 border-b border-border flex items-center px-2 bg-background"
+                  >
                     {tabs.map((tab) => {
                       const isActive = activeMiddleTab === tab.id;
                       return (
                         <button
                           key={tab.id}
                           onClick={() => setActiveMiddleTab(tab.id)}
-                          className={`flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium transition-all relative cursor-pointer ${
+                          aria-current={isActive ? "true" : undefined}
+                          className={`flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium transition-colors relative -outline-offset-2 cursor-pointer ${
                             isActive
-                              ? "text-emerald-400"
-                              : "text-zinc-500 hover:text-zinc-300"
+                              ? "text-accent"
+                              : "text-muted hover:text-foreground"
                           }`}
                         >
                           <tab.icon className="w-3.5 h-3.5" />
                           {tab.label}
+                          {tab.id === "analytics" && <InsightsTabDot />}
                           {/* Active underline */}
                           {isActive && (
-                            <div className="absolute bottom-0 left-2 right-2 h-[2px] bg-emerald-500 rounded-full" />
+                            <div className="absolute bottom-0 left-2 right-2 h-[2px] bg-accent rounded-full" />
                           )}
                         </button>
                       );
                     })}
-                  </div>
+                  </nav>
 
                   {/* Active Window Content */}
                   <div className="flex-1 overflow-y-auto">
@@ -205,7 +248,7 @@ export default function DashboardPage() {
                 <>
                   <HorizontalHandle />
                   <Panel defaultSize="25" minSize="15" maxSize="45">
-                    <div className="h-full overflow-hidden border-t border-zinc-800/50">
+                    <div className="h-full overflow-hidden border-t border-border">
                       <NotesPanel />
                     </div>
                   </Panel>
@@ -214,14 +257,17 @@ export default function DashboardPage() {
             </Group>
           </Panel>
 
-          <VerticalHandle />
-
-          {/* ──── Right Panel: AI Chat ──── */}
-          <Panel defaultSize="25" minSize="20" maxSize="40">
-            <div className="h-full overflow-hidden border-l border-zinc-800/50">
-              <ChatBotPanel />
-            </div>
-          </Panel>
+          {/* ──── Right Panel: AI Chat (see AI_ASSISTANT_ENABLED) ──── */}
+          {AI_ASSISTANT_ENABLED && (
+            <>
+              <VerticalHandle />
+              <Panel defaultSize="25" minSize="20" maxSize="40">
+                <div className="h-full overflow-hidden border-l border-border">
+                  <ChatBotPanel />
+                </div>
+              </Panel>
+            </>
+          )}
         </Group>
       </div>
     </div>
